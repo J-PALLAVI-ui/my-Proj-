@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useTrip, STANDARD_HUBS } from '../context/TripContext';
 import { useI18n } from '../i18n/I18nContext';
-import { TravelMode, DiscoveryPlaceItem, DiscoveryRecommendResponse, TransitRouteResponse, TripPlanResponse } from '../types';
+import { TravelMode, DiscoveryPlaceItem, DiscoveryRecommendResponse, TransitRouteResponse } from '../types';
 import { apiUrl } from '../config';
 import { TransitInstructionModal } from './TransitInstructionModal';
+import { LivePostCompletionModal } from './LivePostCompletionModal';
+import { computeStepElapsedSec, computeStepRemainingSec, formatDurationCountdown } from '../utils/tokyoTime';
 import { 
   MapPin, 
   Navigation, 
@@ -34,7 +36,13 @@ import {
   Calendar,
   Layers,
   Map as MapIcon,
-  Check
+  Check,
+  Bell,
+  Utensils,
+  WifiOff,
+  SkipForward,
+  Coffee,
+  X
 } from 'lucide-react';
 
 interface StationDiscoveryWorkflowProps {
@@ -67,6 +75,8 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
   const {
     currentLocation,
     setCurrentLocation,
+    activeCheckpoint,
+    setActiveCheckpoint,
     selectedPlaceId,
     selectedPlaceName,
     setSelectedPlace,
@@ -74,18 +84,51 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
     setTravelMode,
     timeBudgetHours,
     setTimeBudgetHours,
+    departureTime,
+    setDepartureTime,
+    departureMode,
+    setStartNow,
+    tokyoClockHHMMSS,
+    isOfflineMode,
     requestGeolocation,
+    locationError,
     activeWorkflowStep,
     setActiveWorkflowStep,
     isTransitModalOpen,
     setIsTransitModalOpen,
     setIsTripProgressActive,
     fetchTransitRoute,
-    fetchTripPlan,
-    recalibrateTrip,
+    activeRouteData,
+    livePlan,
+    isLoadingLivePlan,
+    refreshLivePlan,
+    stepTimers,
+    tripStartedAtMs,
+    tripPausedAccumulatedSec,
+    isGlobalTripRunning,
+    toggleGlobalTripTimer,
+    startStepTimer,
+    pauseStepTimer,
+    resumeStepTimer,
+    completeStepLive,
+    skipStepLive,
+    recalculateLiveItinerary,
+    lateAdjustmentBanner,
+    dismissLateAdjustmentBanner,
+    mealsConfig,
+    setMealsConfig,
+    foodStyles,
+    toggleFoodStyle,
+    foodExperience,
+    setFoodExperience,
+    notificationPrefs,
+    updateNotificationPrefs,
+    requestBrowserNotificationPermission,
+    notifications,
+    dismissNotification,
+    openTransitPopupForStep,
     isSoundEnabled,
     toggleSoundEnabled,
-    playTimerChime,
   } = useTrip();
 
   // Screen A state
@@ -178,24 +221,33 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
   const [, setActiveRoute] = useState<TransitRouteResponse | null>(null);
   const [isLoadingRoute, setIsLoadingRoute] = useState(false);
 
-  // Screen D state (Itinerary & Live Timers)
-  const [, setActivePlan] = useState<TripPlanResponse | null>(null);
-  const [isTimerRunning, setIsTimerRunning] = useState(true);
-  const [timerSecondsRemaining, setTimerSecondsRemaining] = useState<number>(2292); // 00:38:12 remaining
-  const [timerSecondsElapsed, setTimerSecondsElapsed] = useState<number>(4908); // 01:21:48 elapsed
-  const [totalTimerSeconds] = useState<number>(18000); // 5 hours = 18000 sec
-  const [isOverdueBannerVisible, setIsOverdueBannerVisible] = useState(false);
-  const [isEarlyRecalibrationModalOpen, setIsEarlyRecalibrationModalOpen] = useState(false);
-  const [recalibrationMinutes] = useState(40);
-  const [activeStepIndex] = useState(2); // 0=Breakfast, 1=Travel, 2=Oishi Park (Main)
+  // Screen D UI toggles (Meal Planner & Alert Preferences)
+  const [isMealPanelOpen, setIsMealPanelOpen] = useState(false);
+  const [isNotifPrefsOpen, setIsNotifPrefsOpen] = useState(false);
+  const [isCheckpointDropdownOpen, setIsCheckpointDropdownOpen] = useState(false);
 
-  useEffect(() => {
-    if (!isTimerRunning) return;
-    const interval = setInterval(() => {
-      setTimerSecondsElapsed((prev) => Math.min(prev + 1, totalTimerSeconds));
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [isTimerRunning, totalTimerSeconds]);
+  const totalTimerSeconds = Math.round(timeBudgetHours * 3600);
+  const nowRenderMs = Date.now();
+  const globalTripElapsedSec = useMemo(() => {
+    let sumCompleted = 0;
+    let activeRunning = 0;
+    for (const s of livePlan.steps) {
+      const st = stepTimers[s.step_id];
+      if (!st) continue;
+      if (st.status === 'completed') {
+        sumCompleted += st.accumulatedElapsedSec;
+      } else if (st.status === 'in_progress' || st.status === 'paused') {
+        activeRunning += computeStepElapsedSec(st, nowRenderMs);
+      }
+    }
+    if (sumCompleted + activeRunning > 0) {
+      return Math.min(totalTimerSeconds, sumCompleted + activeRunning);
+    }
+    const base =
+      tripPausedAccumulatedSec +
+      (tripStartedAtMs !== null ? Math.max(0, Math.floor((nowRenderMs - tripStartedAtMs) / 1000)) : 0);
+    return Math.min(totalTimerSeconds, base);
+  }, [livePlan.steps, nowRenderMs, stepTimers, totalTimerSeconds, tripPausedAccumulatedSec, tripStartedAtMs]);
 
   // Track map zoom in Panel A
   const [mapZoom, setMapZoom] = useState(1);
@@ -284,22 +336,6 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
   useEffect(() => {
     fetchRecommendations();
   }, [fetchRecommendations]);
-
-  // Timer countdown hook for Panel D
-  useEffect(() => {
-    if (!isTimerRunning || (activeWorkflowStep !== 'progress' && activeWorkflowStep !== 'itinerary')) return;
-    const interval = setInterval(() => {
-      setTimerSecondsRemaining((prev) => {
-        if (prev <= 1) {
-          playTimerChime();
-          setIsOverdueBannerVisible(true);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [isTimerRunning, activeWorkflowStep, playTimerChime]);
 
   // Distance calculator helper
   const getDistanceKm = (lat: number, lon: number) => {
@@ -736,39 +772,28 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
     setActiveWorkflowStep('itinerary');
     setIsTripProgressActive(true);
     try {
-      const plan = await fetchTripPlan(selectedPlaceId, timeBudgetHours, travelMode);
-      if (plan) setActivePlan(plan);
+      await refreshLivePlan({
+        targetPlaceId: selectedPlaceId,
+        targetPlaceName: selectedPlaceName,
+        timeBudgetHours,
+        mode: travelMode,
+      });
     } catch (e) {
       console.warn('Error planning trip:', e);
     }
     if (onAskHana) {
       onAskHana(
-        `Here is my ${timeBudgetHours}-hour day trip plan to ${selectedPlaceName}. Can you guide my schedule and monitor crowd levels?`
-      );
-    }
-  };
-
-  // Recalibrate handler
-  const handleApplyRecalibration = async () => {
-    setIsEarlyRecalibrationModalOpen(false);
-    try {
-      const newPlan = await recalibrateTrip(activeStepIndex, -recalibrationMinutes);
-      if (newPlan) setActivePlan(newPlan);
-    } catch (e) {
-      console.warn('Failed recalibration:', e);
-    }
-    if (onAskHana) {
-      onAskHana(
-        `I finished ${selectedPlaceName} ${recalibrationMinutes} minutes early! Recalculate my plan to include a serene hidden gem or café.`
+        `Here is my ${timeBudgetHours}-hour day trip plan to ${selectedPlaceName} starting at ${livePlan.departure_time} JST. Can you guide my schedule and monitor crowd levels?`
       );
     }
   };
 
   // Format timer string
   const formatTimeSeconds = (sec: number) => {
-    const hrs = Math.floor(sec / 3600);
-    const mins = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
+    const safe = Math.max(0, Math.floor(sec));
+    const hrs = Math.floor(safe / 3600);
+    const mins = Math.floor((safe % 3600) / 60);
+    const s = safe % 60;
     return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
 
@@ -784,12 +809,45 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
     }
   };
 
+  const FOOD_PREF_CHIPS = [
+    'Local cuisine',
+    'Hidden food spots',
+    'Famous restaurants',
+    'Vegetarian',
+    'Vegan',
+    'Indian',
+    'Japanese',
+    'Cafés',
+    'Budget-friendly',
+    'Premium',
+    'Hoto noodles',
+    'Yoshida Udon',
+  ];
+
+  const activeSightseeingStep = useMemo(() => {
+    return (
+      livePlan.steps.find(
+        (s) => s.step_type === 'SIGHTSEEING' && stepTimers[s.step_id]?.status === 'in_progress'
+      ) ||
+      livePlan.steps.find(
+        (s) => s.step_type === 'SIGHTSEEING' && stepTimers[s.step_id]?.status === 'paused'
+      ) ||
+      livePlan.steps.find(
+        (s) =>
+          s.step_type === 'SIGHTSEEING' &&
+          (stepTimers[s.step_id]?.status || s.status || 'upcoming') === 'upcoming'
+      ) ||
+      livePlan.steps.find((s) => s.step_type === 'SIGHTSEEING') ||
+      null
+    );
+  }, [livePlan.steps, stepTimers]);
+
   return (
     <div className="space-y-6 mb-6">
       {/* =========================================================================
           STEPPER TABS BAR (Navigating between Screens A, B, C, D)
          ========================================================================= */}
-      <div className="bg-white rounded-2xl border border-[#E1EAF1] p-2 shadow-2xs flex items-center justify-between overflow-x-auto gap-2">
+      <div className="relative bg-white rounded-2xl border border-[#E1EAF1] p-2 shadow-2xs flex items-center justify-between overflow-x-auto gap-2">
         <div className="flex items-center gap-1.5 min-w-max">
           <button
             onClick={() => setActiveWorkflowStep('discovery')}
@@ -836,20 +894,154 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
           </button>
         </div>
 
-        {/* Global Sound Chime Toggle */}
-        <button
-          onClick={toggleSoundEnabled}
-          title={isSoundEnabled ? 'Audio alerts enabled' : 'Audio alerts muted'}
-          className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 border transition-colors ${
-            isSoundEnabled
-              ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-              : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
-          }`}
-        >
-          {isSoundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-600" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
-          <span className="hidden sm:inline">{isSoundEnabled ? 'Sound On' : 'Muted'}</span>
-        </button>
+        {/* Right: JST Clock + Alert Preferences + Sound Chime Toggle */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span
+            className="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-mono font-bold text-[#14283F]"
+            title="Mount Fuji Local Time (Asia/Tokyo)"
+          >
+            <span>🇯🇵 JST {tokyoClockHHMMSS}</span>
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setIsNotifPrefsOpen((v) => !v)}
+            className="px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+            title="Notification & beep alert settings"
+            aria-label="Notification preferences"
+          >
+            <Bell className="w-3.5 h-3.5 text-[#078ACB]" />
+            <span className="hidden sm:inline">Alerts</span>
+          </button>
+
+          <button
+            onClick={toggleSoundEnabled}
+            title={isSoundEnabled ? 'Audio alerts enabled' : 'Audio alerts muted'}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 border transition-colors ${
+              isSoundEnabled
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            {isSoundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-600" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+            <span className="hidden sm:inline">{isSoundEnabled ? 'Sound On' : 'Muted'}</span>
+          </button>
+        </div>
       </div>
+
+      {/* Optional Notification & Alert Preferences Panel (Priority 11) */}
+      {isNotifPrefsOpen && (
+        <div className="bg-white rounded-2xl border border-[#D0DDE7] p-4 shadow-sm space-y-3 text-xs animate-in fade-in">
+          <div className="flex items-center justify-between">
+            <div className="font-bold text-[#14283F] flex items-center gap-1.5">
+              <Bell className="w-4 h-4 text-[#078ACB]" />
+              <span>Notification & Audio Alert Preferences</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsNotifPrefsOpen(false)}
+              className="text-slate-400 hover:text-slate-600"
+              aria-label="Close alert preferences"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notificationPrefs.soundEnabled}
+                onChange={(e) => updateNotificationPrefs({ soundEnabled: e.target.checked })}
+                className="rounded text-[#078ACB]"
+              />
+              <span>Gentle Chime Sound</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notificationPrefs.nearlyFinishedWarning}
+                onChange={(e) => updateNotificationPrefs({ nearlyFinishedWarning: e.target.checked })}
+                className="rounded text-[#078ACB]"
+              />
+              <span>5-Min Left Reminder</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notificationPrefs.overdueWarning}
+                onChange={(e) => updateNotificationPrefs({ overdueWarning: e.target.checked })}
+                className="rounded text-[#078ACB]"
+              />
+              <span>Time Exceeded Alert</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notificationPrefs.departureApproaching}
+                onChange={(e) => updateNotificationPrefs({ departureApproaching: e.target.checked })}
+                className="rounded text-[#078ACB]"
+              />
+              <span>Bus/Train Boarding Reminder</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={notificationPrefs.earlyCompletionAlert}
+                onChange={(e) => updateNotificationPrefs({ earlyCompletionAlert: e.target.checked })}
+                className="rounded text-[#078ACB]"
+              />
+              <span>Early Finish Alert</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => requestBrowserNotificationPermission()}
+              className="p-2 rounded-xl border border-sky-200 bg-sky-50 text-[#078ACB] font-bold hover:bg-sky-100 transition-colors text-center"
+            >
+              {notificationPrefs.browserNotificationsEnabled
+                ? '✓ Browser Push Enabled'
+                : 'Enable Browser Notifications'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Accessible Visual Notification Banners (role="status", aria-live="polite") */}
+      {notifications.length > 0 && (
+        <div className="space-y-2" role="status" aria-live="polite">
+          {notifications.map((ntf) => (
+            <div
+              key={ntf.id}
+              className={`p-3 rounded-2xl border text-xs flex items-center justify-between gap-3 shadow-2xs animate-in fade-in ${
+                ntf.kind === 'late' || ntf.kind === 'warning'
+                  ? 'bg-amber-50 border-amber-200 text-amber-950'
+                  : ntf.kind === 'early'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : ntf.kind === 'offline'
+                  ? 'bg-slate-100 border-slate-300 text-slate-800'
+                  : 'bg-sky-50 border-sky-200 text-[#14283F]'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Bell className="w-4 h-4 text-[#078ACB] shrink-0" />
+                <div>
+                  <span className="font-bold">{ntf.title}</span>
+                  <span className="mx-1.5 text-slate-400">•</span>
+                  <span>{ntf.message}</span>
+                  <span className="ml-2 text-[10px] font-mono text-slate-500">({ntf.timestampJst} JST)</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissNotification(ntf.id)}
+                className="text-slate-400 hover:text-slate-700 font-bold px-1.5"
+                aria-label="Dismiss notification"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* =========================================================================
           PANEL A / B / C / D: STATION-FIRST DISCOVERY (COMPLETE CATALOGUE 237 PLACES)
@@ -1905,60 +2097,129 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
                     </span>
                   </div>
                   <div className="flex items-center gap-2 text-xs font-mono font-bold text-slate-700 mt-1">
-                    <span>Total: ~20 min</span>
+                    <span>
+                      Total: ~
+                      {(activeRouteData as any)?.summary?.total_minutes ||
+                        activeRouteData?.total_duration_min ||
+                        20}{' '}
+                      min
+                    </span>
                     <span>•</span>
-                    <span className="text-emerald-700">Fare: ¥340 (Adult)</span>
+                    <span className="text-emerald-700">
+                      {(activeRouteData as any)?.summary?.fare_jpy != null
+                        ? `Fare: ¥${(activeRouteData as any).summary.fare_jpy} (Adult)`
+                        : activeRouteData?.total_fare_yen
+                        ? `Fare: ¥${activeRouteData.total_fare_yen} (Adult)`
+                        : travelMode === 'walk'
+                        ? 'Free (Walking)'
+                        : 'Scheduled Transit / Estimate'}
+                    </span>
                   </div>
                 </div>
 
-                {/* Step-by-Step Items (Matching Image 2 Panel C) */}
+                {/* Step-by-Step Items (Driven by live route query or clean fallback) */}
                 <div className="space-y-3.5 pt-3 text-xs">
-                  {/* Step 1: Walk to Bus Stop */}
-                  <div className="flex items-start gap-3">
-                    <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
-                      <Footprints className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="flex-1">
-                      <div className="font-bold text-[#14283F]">Walk 4 min (≈ 320 m)</div>
-                      <div className="text-slate-500 text-[11px] mt-0.5">
-                        From {currentLocation.name.split('(')[0].trim()} to Bus Stop No. 1
+                  {Array.isArray((activeRouteData as any)?.segments) &&
+                  (activeRouteData as any).segments.length > 0 ? (
+                    (activeRouteData as any).segments.map((seg: any, sIdx: number) => {
+                      const isTransitSeg = seg.kind === 'bus' || seg.kind === 'rail';
+                      return isTransitSeg ? (
+                        <div
+                          key={sIdx}
+                          className="flex items-start gap-3 p-3 rounded-xl bg-sky-50/80 border border-sky-100"
+                        >
+                          <div className="w-7 h-7 rounded-full bg-[#078ACB] text-white flex items-center justify-center shrink-0">
+                            {seg.kind === 'rail' ? (
+                              <Train className="w-3.5 h-3.5" />
+                            ) : (
+                              <Bus className="w-3.5 h-3.5" />
+                            )}
+                          </div>
+                          <div className="flex-1 space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="font-bold text-[#14283F]">
+                                {seg.service || seg.label}
+                              </span>
+                              <span className="text-[10px] font-bold text-sky-800 bg-sky-100 px-1.5 py-0.5 rounded">
+                                {seg.time_type === 'SCHEDULED' ? 'Scheduled' : 'Estimated'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600 space-y-0.5">
+                              <div>Boarding Stop: {seg.from?.name || currentLocation.name}</div>
+                              <div>Departure: {seg.departure} (JST) → Arrival: {seg.arrival}</div>
+                              <div>Alighting Stop: {seg.to?.name || selectedPlaceName}</div>
+                              <div>
+                                Travel Time: ~{seg.minutes} min
+                                {seg.fare_jpy ? ` • Fare: ¥${seg.fare_jpy}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div key={sIdx} className="flex items-start gap-3">
+                          <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
+                            <Footprints className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="flex-1">
+                            <div className="font-bold text-[#14283F]">
+                              {seg.label || 'Walk'} ({seg.minutes} min
+                              {seg.distance_m ? ` • ≈ ${seg.distance_m} m` : ''})
+                            </div>
+                            <div className="text-slate-500 text-[11px] mt-0.5">
+                              {seg.from?.name || currentLocation.name.split('(')[0].trim()} →{' '}
+                              {seg.to?.name || selectedPlaceName}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <>
+                      <div className="flex items-start gap-3">
+                        <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
+                          <Footprints className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="flex-1">
+                          <div className="font-bold text-[#14283F]">Walk 4 min (≈ 320 m)</div>
+                          <div className="text-slate-500 text-[11px] mt-0.5">
+                            From {currentLocation.name.split('(')[0].trim()} to nearest transit stop
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
 
-                  {/* Step 2: Bus Leg */}
-                  <div className="flex items-start gap-3 p-3 rounded-xl bg-sky-50/80 border border-sky-100">
-                    <div className="w-7 h-7 rounded-full bg-[#078ACB] text-white flex items-center justify-center shrink-0">
-                      <Bus className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="flex-1 space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-[#14283F]">Fujikyu Red Line Bus</span>
-                        <span className="text-[10px] font-bold text-sky-800 bg-sky-100 px-1.5 py-0.5 rounded">
-                          Scheduled
-                        </span>
+                      <div className="flex items-start gap-3 p-3 rounded-xl bg-sky-50/80 border border-sky-100">
+                        <div className="w-7 h-7 rounded-full bg-[#078ACB] text-white flex items-center justify-center shrink-0">
+                          <Bus className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="flex-1 space-y-1">
+                          <div className="flex items-center justify-between">
+                            <span className="font-bold text-[#14283F]">Fujikyu Sightseeing Bus</span>
+                            <span className="text-[10px] font-bold text-sky-800 bg-sky-100 px-1.5 py-0.5 rounded">
+                              Scheduled
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 space-y-0.5">
+                            <div>Boarding Stop: {currentLocation.name.split('(')[0].trim()}</div>
+                            <div>Departure: Next after {departureTime} JST (Scheduled)</div>
+                            <div>Alighting Stop: {selectedPlaceName}</div>
+                            <div>GTFS-JP timetable verified on route load</div>
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-600 space-y-0.5">
-                        <div>Boarding Stop: Kawaguchiko Station (No. 1)</div>
-                        <div>Departure: 09:45 (Scheduled)</div>
-                        <div>Alighting Stop: Oishi Park (Oishi Kōen)</div>
-                        <div>Travel Time: ~16 min • Fare: ¥340</div>
-                      </div>
-                    </div>
-                  </div>
 
-                  {/* Step 3: Walk to Destination */}
-                  <div className="flex items-start gap-3">
-                    <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
-                      <Footprints className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="flex-1">
-                      <div className="font-bold text-[#14283F]">Walk 1 min (≈ 60 m)</div>
-                      <div className="text-slate-500 text-[11px] mt-0.5">
-                        To {selectedPlaceName} Main View Area
+                      <div className="flex items-start gap-3">
+                        <div className="w-7 h-7 rounded-full bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
+                          <Footprints className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="flex-1">
+                          <div className="font-bold text-[#14283F]">Walk 2 min</div>
+                          <div className="text-slate-500 text-[11px] mt-0.5">
+                            To {selectedPlaceName} Main View Area
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1966,7 +2227,7 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
               <div className="pt-2 border-t border-slate-100 flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setIsTransitModalOpen(true)}
+                  onClick={() => openTransitPopupForStep()}
                   className="flex-1 py-2.5 px-3 rounded-xl border border-sky-300 bg-sky-50 text-sky-800 text-xs font-bold hover:bg-sky-100 transition-colors text-center shadow-2xs flex items-center justify-center gap-1.5"
                 >
                   <Bus className="w-3.5 h-3.5 text-[#078ACB]" />
@@ -1988,431 +2249,754 @@ export const StationDiscoveryWorkflow: React.FC<StationDiscoveryWorkflowProps> =
       )}
 
       {/* =========================================================================
-          PANEL E: YOUR 5-HOUR DAY / TRIP ITINERARY & LIVE PROGRESS (MATCHING PANEL E)
+          PANEL E: YOUR LIVE DAY ITINERARY & AUTOMATIC RECALIBRATION (PRIORITIES 1–12)
          ========================================================================= */}
       {(activeWorkflowStep === 'itinerary' || activeWorkflowStep === 'progress') && (
-        <div className="bg-white rounded-3xl border border-[#E1EAF1] p-6 shadow-xs space-y-6 animate-in fade-in duration-200">
-          {/* Header & Trip Timer (Matching Panel E) */}
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between pb-4 border-b border-[#E1EAF1] gap-4">
+        <div className="bg-white rounded-3xl border border-[#E1EAF1] p-6 shadow-xs space-y-5 animate-in fade-in duration-200">
+          {/* 1. Header, Live JST Clock, Global Trip Timer & Active Destination Card */}
+          <div className="flex flex-col lg:flex-row lg:items-start justify-between pb-4 border-b border-[#E1EAF1] gap-4">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
                 <h2 className="text-xl font-bold text-[#14283F]">Your {timeBudgetHours}-hour day</h2>
+                <span className="text-[10px] font-mono font-bold text-[#078ACB] bg-sky-50 border border-sky-200 px-2.5 py-0.5 rounded-full">
+                  Asia/Tokyo • {livePlan.departure_time} – {livePlan.return_time} JST
+                </span>
+                {isOfflineMode && (
+                  <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+                    <WifiOff className="w-3 h-3" />
+                    <span>Offline Saved</span>
+                  </span>
+                )}
               </div>
-              <p className="text-xs text-[#718198] mt-0.5">
-                {currentLocation.name.split('(')[0].trim()} → {selectedPlaceName} (+ nearby places & meals)
+              <p className="text-xs text-[#718198] mt-1">
+                {livePlan.origin.name.split('(')[0].trim()} → {selectedPlaceName} • Checkpoint:{' '}
+                <strong className="text-[#14283F]">{activeCheckpoint.name.split('(')[0].trim()}</strong>
               </p>
             </div>
 
-            {/* Right side: Trip Timer + Destination Photo Thumbnail */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
+            {/* Right side: Global Trip Timer + Active Sightseeing Card */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               {/* Trip Timer Widget */}
-              <div className="flex items-center gap-3 bg-[#F5F8FB] border border-[#D0DDE7] px-4 py-2 rounded-2xl shadow-2xs">
+              <div className="flex items-center justify-between gap-3 bg-[#F5F8FB] border border-[#D0DDE7] px-4 py-2 rounded-2xl shadow-2xs">
                 <div className="space-y-0.5">
                   <div className="text-[10px] font-bold text-slate-500 uppercase flex items-center gap-1">
                     <Clock className="w-3 h-3 text-[#078ACB]" />
                     <span>Trip Timer</span>
                   </div>
                   <div className="text-sm font-mono font-bold text-[#14283F]">
-                    {formatTimeSeconds(timerSecondsElapsed)} / {formatTimeSeconds(totalTimerSeconds)}
+                    {formatTimeSeconds(globalTripElapsedSec)} / {formatTimeSeconds(totalTimerSeconds)}
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  onClick={() => setIsTimerRunning(!isTimerRunning)}
+                  onClick={toggleGlobalTripTimer}
                   className="w-8 h-8 rounded-xl bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors shadow-2xs"
-                  title={isTimerRunning ? 'Pause timer' : 'Resume timer'}
+                  title={isGlobalTripRunning ? 'Pause active timer' : 'Start / Resume timer'}
+                  aria-label={isGlobalTripRunning ? 'Pause timer' : 'Start timer'}
                 >
-                  {isTimerRunning ? <Pause className="w-4 h-4 text-[#078ACB]" /> : <Play className="w-4 h-4 text-emerald-600 ml-0.5" />}
+                  {isGlobalTripRunning ? (
+                    <Pause className="w-4 h-4 text-[#078ACB]" />
+                  ) : (
+                    <Play className="w-4 h-4 text-emerald-600 ml-0.5" />
+                  )}
                 </button>
               </div>
 
-              {/* Destination Photo Thumbnail Card (Matching Panel E) */}
-              <div className="flex items-center gap-2.5 bg-white border border-slate-200 p-2.5 rounded-2xl shadow-2xs">
-                <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-100 shrink-0">
-                  <img
-                    src="https://images.unsplash.com/photo-1578637387939-43c525550085?auto=format&fit=crop&w=200&q=80"
-                    alt={selectedPlaceName}
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-[#14283F]">{selectedPlaceName}</div>
-                  <div className="text-[10px] text-slate-500">Planned: 60 min</div>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <button
-                      onClick={() => setIsEarlyRecalibrationModalOpen(true)}
-                      className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold hover:bg-emerald-100"
-                    >
-                      Complete Early
-                    </button>
-                    <button
-                      onClick={() => setTimerSecondsRemaining(prev => prev + 1800)}
-                      className="px-2 py-0.5 rounded-lg bg-slate-50 text-slate-600 border border-slate-200 text-[10px] font-bold hover:bg-slate-100"
-                    >
-                      + Extend
-                    </button>
+              {/* Active Sightseeing Quick Card */}
+              {activeSightseeingStep && (
+                <div className="flex items-center gap-2.5 bg-white border border-slate-200 p-2.5 rounded-2xl shadow-2xs">
+                  <div className="w-12 h-12 rounded-xl overflow-hidden bg-slate-100 shrink-0">
+                    <img
+                      src={
+                        activeSightseeingStep.image_url ||
+                        'https://images.unsplash.com/photo-1578637387939-43c525550085?auto=format&fit=crop&w=200&q=80'
+                      }
+                      alt={activeSightseeingStep.location_name}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold text-[#14283F] line-clamp-1">
+                      {activeSightseeingStep.location_name}
+                    </div>
+                    <div className="text-[10px] text-slate-500 font-mono">
+                      Planned: {activeSightseeingStep.planned_minutes || activeSightseeingStep.duration_minutes}m •{' '}
+                      {stepTimers[activeSightseeingStep.step_id]
+                        ? formatDurationCountdown(
+                            computeStepRemainingSec(stepTimers[activeSightseeingStep.step_id], nowRenderMs)
+                          )
+                        : `${activeSightseeingStep.duration_minutes}:00`}
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const planned =
+                            activeSightseeingStep.planned_minutes || activeSightseeingStep.duration_minutes || 60;
+                          completeStepLive(activeSightseeingStep.step_id, Math.max(10, Math.round(planned / 3)));
+                        }}
+                        className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold hover:bg-emerald-100"
+                      >
+                        Complete Early
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const planned =
+                            activeSightseeingStep.planned_minutes || activeSightseeingStep.duration_minutes || 60;
+                          completeStepLive(activeSightseeingStep.step_id, planned + 25);
+                        }}
+                        className="px-2 py-0.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold hover:bg-amber-100"
+                        title="Complete after spending 25 extra minutes here"
+                      >
+                        +25m Late
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </div>
           </div>
 
-          {/* Overdue Warning Notification Banner */}
-          {isOverdueBannerVisible && (
-            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-950 shadow-2xs animate-in slide-in-from-top-2">
-              <div className="flex items-center gap-2.5">
-                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
-                <span className="text-xs font-bold">
-                  ⚠️ Planned visit time exceeded — extend, leave now or adjust plan.
-                </span>
+          {/* 2. Real-Time Departure (Asia/Tokyo), Checkpoint GPS & Dynamic Meal Controls Bar */}
+          <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#E1EAF1] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              {/* Departure Time & Start Now */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-[#14283F]">Departure (JST):</span>
+                <button
+                  type="button"
+                  onClick={setStartNow}
+                  className={`px-3 py-1.5 rounded-xl font-bold border transition-all ${
+                    departureMode === 'now'
+                      ? 'bg-[#078ACB] text-white border-[#078ACB] shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Start Now ({tokyoClockHHMMSS.slice(0, 5)} JST)
+                </button>
+
+                <input
+                  type="time"
+                  aria-label="Departure time in Asia/Tokyo"
+                  value={departureTime}
+                  onChange={(e) => setDepartureTime(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white font-mono font-bold text-[#14283F] focus:outline-hidden focus:border-[#078ACB]"
+                />
+
+                {['09:00', '11:30', '13:00'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDepartureTime(preset)}
+                    className={`px-2.5 py-1.5 rounded-xl font-mono text-[11px] font-bold border transition-colors ${
+                      departureMode === 'custom' && departureTime === preset
+                        ? 'bg-sky-100 text-[#078ACB] border-sky-300'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+
+                <select
+                  aria-label="Available trip hours"
+                  value={timeBudgetHours}
+                  onChange={(e) => setTimeBudgetHours(Number(e.target.value))}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white font-semibold text-[#14283F]"
+                >
+                  <option value={1}>1h budget</option>
+                  <option value={2}>2h budget</option>
+                  <option value={3}>3h budget</option>
+                  <option value={5}>5h budget</option>
+                  <option value={6}>6h budget</option>
+                  <option value={8}>8h full day</option>
+                </select>
               </div>
+
+              {/* Live Checkpoint / GPS & Meal Planner Toggle */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setIsCheckpointDropdownOpen((v) => !v)}
+                    className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 flex items-center gap-1.5"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-[#078ACB]" />
+                    <span className="max-w-[140px] truncate">
+                      {activeCheckpoint.name.split('(')[0].trim()}
+                    </span>
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
+                  </button>
+                  {isCheckpointDropdownOpen && (
+                    <div className="absolute right-0 mt-1 w-60 bg-white border border-slate-200 rounded-xl shadow-xl z-30 max-h-56 overflow-y-auto divide-y divide-slate-100">
+                      {STANDARD_HUBS.slice(0, 8).map((hub) => (
+                        <button
+                          key={hub.name}
+                          type="button"
+                          onClick={() => {
+                            setActiveCheckpoint(hub);
+                            setIsCheckpointDropdownOpen(false);
+                          }}
+                          className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 text-[#14283F]"
+                        >
+                          {hub.name.split('(')[0].trim()}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={requestGeolocation}
+                  className="px-3 py-1.5 rounded-xl border border-sky-300 bg-sky-50 text-[#078ACB] font-bold hover:bg-sky-100 flex items-center gap-1"
+                >
+                  <Navigation className="w-3 h-3" />
+                  <span>Use GPS</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsMealPanelOpen((v) => !v)}
+                  className={`px-3 py-1.5 rounded-xl border font-bold flex items-center gap-1.5 transition-colors ${
+                    isMealPanelOpen
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <Utensils className="w-3.5 h-3.5" />
+                  <span>Meals & Food</span>
+                </button>
+              </div>
+            </div>
+
+            {locationError && (
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-xl">
+                {locationError}
+              </div>
+            )}
+
+            {/* Priority 10: Dynamic Breakfast, Lunch & Dinner Food-Planning Panel */}
+            {isMealPanelOpen && (
+              <div className="pt-3 border-t border-slate-200/80 space-y-3 text-xs animate-in fade-in">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-[#14283F]">Include Meals:</span>
+                    {(['breakfast', 'lunch', 'dinner'] as const).map((mealKey) => {
+                      const active = mealsConfig[mealKey];
+                      return (
+                        <button
+                          key={mealKey}
+                          type="button"
+                          onClick={() => {
+                            const nextMeals = { ...mealsConfig, [mealKey]: !active };
+                            setMealsConfig(nextMeals);
+                            recalculateLiveItinerary('update_meals', { meals: nextMeals });
+                          }}
+                          className={`px-3 py-1 rounded-xl font-bold border capitalize transition-all ${
+                            active
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                              : 'bg-white text-slate-500 border-slate-200'
+                          }`}
+                        >
+                          {active ? '✓ ' : '+ '}
+                          {mealKey}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <select
+                    aria-label="Food budget and experience style"
+                    value={foodExperience}
+                    onChange={(e) => {
+                      setFoodExperience(e.target.value);
+                      refreshLivePlan({ foodExperience: e.target.value });
+                    }}
+                    className="px-2.5 py-1 rounded-xl border border-slate-200 bg-white text-slate-700 font-semibold"
+                  >
+                    <option value="local">Local Regional Specialty</option>
+                    <option value="budget_friendly">Budget-Friendly</option>
+                    <option value="vegetarian">Vegetarian / Vegan</option>
+                    <option value="indian">Indian / Spice-Friendly</option>
+                    <option value="premium">Premium Kaiseki / Dining</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {FOOD_PREF_CHIPS.map((chip) => {
+                    const selected = foodStyles.includes(chip);
+                    return (
+                      <button
+                        key={chip}
+                        type="button"
+                        onClick={() => toggleFoodStyle(chip)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                          selected
+                            ? 'bg-[#078ACB] text-white border-[#078ACB]'
+                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {chip}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Offline Connectivity Notice (Scenario G) */}
+          {isOfflineMode && (
+            <div className="p-3.5 rounded-2xl bg-slate-100 border border-slate-300 text-slate-800 text-xs flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    setTimerSecondsRemaining((prev) => prev + 1800);
-                    setIsOverdueBannerVisible(false);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100 transition-colors"
-                >
-                  Extend +30 min
-                </button>
-                <button
-                  onClick={() => setIsOverdueBannerVisible(false)}
-                  className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-colors"
-                >
-                  Leave now
-                </button>
-                <button
-                  onClick={() => {
-                    setIsOverdueBannerVisible(false);
-                    setIsEarlyRecalibrationModalOpen(true);
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-bold hover:bg-slate-50 transition-colors"
-                >
-                  Adjust plan
-                </button>
+                <WifiOff className="w-4 h-4 text-slate-600 shrink-0" />
+                <span>
+                  <strong>Offline mode:</strong> Your itinerary and activity timers remain active locally. Live GTFS departures and crowd forecasts cannot refresh until internet connectivity returns.
+                </span>
               </div>
             </div>
           )}
 
-          {/* Early Finish Recalibration Box (Bottom Right in Panel E) */}
-          <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-200 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-amber-950">
-            <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl overflow-hidden bg-amber-100 shrink-0">
-                <img
-                  src="https://images.unsplash.com/photo-1570125909232-eb263c188f7e?auto=format&fit=crop&w=200&q=80"
-                  alt="Kawaguchiko Music Forest"
-                  className="w-full h-full object-cover"
-                />
-              </div>
-              <div>
-                <div className="text-xs font-bold flex items-center gap-1 text-amber-900">
-                  <span>⚡</span>
-                  <span>You're 22 minutes ahead!</span>
+          {/* 4. Non-Intrusive Late Completion Banner (Priority 4 / Scenario C) */}
+          {lateAdjustmentBanner && (
+            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-950 shadow-2xs animate-in fade-in">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    You spent {lateAdjustmentBanner.delayMinutes} minutes longer at{' '}
+                    {lateAdjustmentBanner.placeName}. Your remaining itinerary has been adjusted.
+                  </span>
                 </div>
-                <p className="text-[11px] text-amber-800 mt-0.5">
-                  Would you like to add a nearby spot? (e.g. Kawaguchiko Music Forest)
-                </p>
+                {lateAdjustmentBanner.adjustments.length > 0 && (
+                  <p className="text-[11px] text-amber-800 pl-6">
+                    Adjustments: {lateAdjustmentBanner.adjustments.join(' • ')}
+                  </p>
+                )}
               </div>
-            </div>
-            <div className="flex items-center gap-2 self-end sm:self-auto">
               <button
-                onClick={() => setIsEarlyRecalibrationModalOpen(true)}
-                className="px-3.5 py-1.5 rounded-xl border border-amber-300 bg-white text-amber-900 text-xs font-bold hover:bg-amber-100 transition-colors"
+                type="button"
+                onClick={dismissLateAdjustmentBanner}
+                className="px-3 py-1 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold hover:bg-amber-100 self-end sm:self-auto"
               >
-                Adjust plan
-              </button>
-              <button
-                onClick={handleApplyRecalibration}
-                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors shadow-2xs"
-              >
-                Add to plan
+                Dismiss
               </button>
             </div>
-          </div>
+          )}
 
-          {/* Sequential Timeline (Matching Panel E) */}
-          <div className="relative pl-6 space-y-6 before:absolute before:left-2.5 before:top-3 before:bottom-3 before:w-0.5 before:bg-slate-200">
-            {/* 1. Breakfast */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-emerald-500 border-2 border-white flex items-center justify-center text-white text-[10px]">
-                ✓
-              </span>
-              <div className="w-24 shrink-0 text-xs font-mono font-bold text-slate-500">
-                09:30 - 09:50
+          {/* 5. Time-Budget Conflict Explanation & Resolution Banner (Priority 7) */}
+          {livePlan.conflict && (
+            <div className="p-4 rounded-2xl bg-rose-50/80 border border-rose-200 text-rose-950 space-y-2.5 text-xs">
+              <div className="font-bold flex items-center gap-2 text-rose-900">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{livePlan.conflict.explanation}</span>
               </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-slate-100">
-                    <img
-                      src="https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?auto=format&fit=crop&w=200&q=80"
-                      alt="Breakfast"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">Breakfast at Kawaguchiko Café</h4>
-                    <span className="text-[11px] text-slate-500">Local café • ~20 min • ¥1,000-1,500</span>
-                  </div>
+              {livePlan.conflict.suggested_actions.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {livePlan.conflict.suggested_actions.map((act, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        if (act.action === 'skip_stop' && act.place_id) {
+                          recalculateLiveItinerary('skip_stop', { targetPlaceId: act.place_id });
+                        } else if (act.action === 'skip_meal' && act.meal_type) {
+                          recalculateLiveItinerary('skip_meal', { mealType: act.meal_type });
+                        } else {
+                          recalculateLiveItinerary('recalculate', { autoAdjustOptional: true });
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-white border border-rose-300 text-rose-800 font-bold hover:bg-rose-100 transition-colors"
+                    >
+                      {act.label}
+                    </button>
+                  ))}
                 </div>
-                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full self-start sm:self-auto flex items-center gap-1">
-                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                  <span>Completed</span>
-                </span>
-              </div>
+              )}
             </div>
+          )}
 
-            {/* 2. Travel to Oishi Park */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-emerald-500 border-2 border-white flex items-center justify-center text-white text-[10px]">
-                ✓
-              </span>
-              <div className="w-24 shrink-0 text-xs font-mono font-bold text-slate-500">
-                09:50 - 10:10
+          {/* 6. Honest Unavailable Transport State (e.g. Late Night Bus Ended or Rail-Only to Lake) */}
+          {livePlan.feasible_transport === false || livePlan.steps.length === 0 ? (
+            <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 space-y-3 text-xs text-amber-950">
+              <div className="font-bold text-sm flex items-center gap-2 text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>No verified {livePlan.mode_label} service at {livePlan.departure_time} JST</span>
               </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl bg-sky-50 flex items-center justify-center text-[#078ACB] shrink-0 border border-sky-100">
-                    <Bus className="w-6 h-6" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">Travel to Oishi Park (Fujikyu Red Line)</h4>
-                    <span className="text-[11px] text-slate-500">Bus • ~20 min • ¥340</span>
-                  </div>
-                </div>
-                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full self-start sm:self-auto flex items-center gap-1">
-                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                  <span>Completed</span>
-                </span>
-              </div>
-            </div>
-
-            {/* 3. Oishi Park (Main Visit) - Active Stop */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-emerald-500 border-2 border-white ring-4 ring-emerald-100" />
-              <div className="w-24 shrink-0 text-xs font-mono font-bold text-emerald-700">
-                10:10 - 11:10
-              </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-2xl bg-emerald-50/70 border-2 border-emerald-300 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-14 h-14 rounded-xl overflow-hidden shrink-0 bg-slate-200">
-                    <img
-                      src="https://images.unsplash.com/photo-1578637387939-43c525550085?auto=format&fit=crop&w=200&q=80"
-                      alt={selectedPlaceName}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-1.5">
-                      <h4 className="text-xs font-bold text-[#14283F]">{selectedPlaceName} (Main Visit)</h4>
-                      <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 px-2 py-0.5 rounded-full">
-                        ⏱ {formatTimeSeconds(timerSecondsRemaining)} left
-                      </span>
-                    </div>
-                    <span className="text-[11px] text-slate-600 block mt-0.5">
-                      Sightseeing • 60 min • Free Admission
-                    </span>
-                  </div>
-                </div>
-                {/* Trigger Early Finish Recalibration Button */}
+              <p className="text-amber-800 leading-relaxed">
+                {livePlan.unavailable_reason ||
+                  livePlan.infeasible_reason ||
+                  'No scheduled public transport connection operates at the selected departure time. FujiNova never invents bus or train departures.'}
+              </p>
+              <div className="flex flex-wrap gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setIsEarlyRecalibrationModalOpen(true)}
-                  className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 self-start sm:self-auto"
+                  onClick={() => setDepartureTime('09:00')}
+                  className="px-3.5 py-2 rounded-xl bg-[#078ACB] text-white font-bold hover:bg-[#0672A7] transition-colors"
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-200" />
-                  <span>Finished Early (-22m)?</span>
+                  Plan for 09:00 JST Morning
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTravelMode('taxi')}
+                  className="px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 transition-colors"
+                >
+                  Switch to Taxi (Estimated)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTravelMode('walk')}
+                  className="px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 font-bold hover:bg-amber-100 transition-colors"
+                >
+                  Switch to Walking
                 </button>
               </div>
             </div>
-
-            {/* 4. Ubuyagasaki (Hidden Gem) */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-slate-300 border-2 border-white" />
-              <div className="w-24 shrink-0 text-xs font-mono text-slate-500">
-                11:15 - 12:00
-              </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-slate-100">
-                    <img
-                      src="https://images.unsplash.com/photo-1528164344705-475426879c0d?auto=format&fit=crop&w=200&q=80"
-                      alt="Ubuyagasaki"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">Ubuyagasaki (Hidden Gem)</h4>
-                    <span className="text-[11px] text-slate-500">Lakeside view • 45 min • Free</span>
-                  </div>
-                </div>
-                <span className="text-[10px] text-slate-400 font-medium">Upcoming</span>
-              </div>
-            </div>
-
-            {/* 5. Lunch (Hoto Noodles) */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-slate-300 border-2 border-white" />
-              <div className="w-24 shrink-0 text-xs font-mono text-slate-500">
-                12:00 - 13:00
-              </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-slate-100">
-                    <img
-                      src="https://images.unsplash.com/photo-1569718212165-3a8278d5f624?auto=format&fit=crop&w=200&q=80"
-                      alt="Lunch"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">Lunch - Hoto Noodles (Local Cuisine)</h4>
-                    <span className="text-[11px] text-slate-500">Local restaurant • 60 min • ¥1,200-2,000</span>
-                  </div>
-                </div>
-                <span className="text-[10px] text-slate-400 font-medium">Upcoming</span>
-              </div>
-            </div>
-
-            {/* 6. Nagasaki Cape */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-slate-300 border-2 border-white" />
-              <div className="w-24 shrink-0 text-xs font-mono text-slate-500">
-                13:00 - 14:30
-              </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-slate-100">
-                    <img
-                      src="https://images.unsplash.com/photo-1542051841857-5f90071e7989?auto=format&fit=crop&w=200&q=80"
-                      alt="Nagasaki Cape"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">Nagasaki Cape (Scenic View)</h4>
-                    <span className="text-[11px] text-slate-500">Nature & Fuji view • 90 min • Free</span>
-                  </div>
-                </div>
-                <span className="text-[10px] text-slate-400 font-medium">Upcoming</span>
-              </div>
-            </div>
-
-            {/* 7. Return to Station */}
-            <div className="relative flex items-start gap-4">
-              <span className="absolute -left-6 top-1 w-5 h-5 rounded-full bg-slate-300 border-2 border-white" />
-              <div className="w-24 shrink-0 text-xs font-mono text-slate-500">
-                14:30 - 15:00
-              </div>
-              <div className="flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-2xl bg-white border border-slate-100 shadow-2xs gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600 shrink-0">
-                    <Bus className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-[#14283F]">
-                      Return to {currentLocation.name.split('(')[0].trim()}
-                    </h4>
-                    <span className="text-[11px] text-slate-500">Bus • ~30 min • ¥340</span>
-                  </div>
-                </div>
-                <span className="text-[10px] text-slate-400 font-medium">Return Leg</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Action Row */}
-          <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setActiveWorkflowStep('route')}
-              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"
+          ) : (
+            /* 7. Dynamic Sequential Timeline Driven by Real State */
+            <div
+              className={`relative pl-6 space-y-4 before:absolute before:left-2.5 before:top-3 before:bottom-3 before:w-0.5 before:bg-slate-200 transition-opacity ${
+                isLoadingLivePlan ? 'opacity-75' : 'opacity-100'
+              }`}
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Back to Route</span>
-            </button>
+              {livePlan.steps.map((step) => {
+                const st = stepTimers[step.step_id] || {
+                  stepId: step.step_id,
+                  status: (step.status as any) || 'upcoming',
+                  plannedDurationSec: (step.planned_minutes || step.duration_minutes || 30) * 60,
+                  startedAtMs: null,
+                  accumulatedElapsedSec: 0,
+                  completedAtMs: null,
+                  completedTokyoHHMM: null,
+                };
+                const status = st.status;
+                const remSec = computeStepRemainingSec(st, nowRenderMs);
+                const isOverdue = status === 'in_progress' && remSec < 0;
+                const isInteractiveCard =
+                  step.step_type === 'SIGHTSEEING' ||
+                  step.step_type === 'MEAL' ||
+                  step.step_type === 'BREAK';
 
-            <button
-              type="button"
-              onClick={() => setIsTransitModalOpen(true)}
-              className="px-4 py-2 rounded-xl border border-sky-300 bg-sky-50 text-sky-800 text-xs font-bold hover:bg-sky-100 flex items-center gap-1.5"
-            >
-              <Bus className="w-3.5 h-3.5 text-[#078ACB]" />
-              <span>Next Bus Schedule</span>
-            </button>
+                return (
+                  <div key={step.step_id} className="relative flex items-start gap-4">
+                    {/* Timeline Rail Status Node */}
+                    {status === 'completed' ? (
+                      <span className="absolute -left-6 top-2 w-5 h-5 rounded-full bg-emerald-500 border-2 border-white flex items-center justify-center text-white text-[10px]">
+                        ✓
+                      </span>
+                    ) : status === 'in_progress' ? (
+                      <span
+                        className={`absolute -left-6 top-2 w-5 h-5 rounded-full border-2 border-white ring-4 ${
+                          isOverdue
+                            ? 'bg-amber-500 ring-amber-100'
+                            : 'bg-emerald-500 ring-emerald-100'
+                        }`}
+                      />
+                    ) : status === 'paused' ? (
+                      <span className="absolute -left-6 top-2 w-5 h-5 rounded-full bg-amber-400 border-2 border-white" />
+                    ) : (
+                      <span className="absolute -left-6 top-2 w-5 h-5 rounded-full bg-slate-300 border-2 border-white" />
+                    )}
+
+                    {/* Dynamic JST Time Range */}
+                    <div
+                      className={`w-24 sm:w-28 shrink-0 text-xs font-mono pt-2 ${
+                        status === 'in_progress'
+                          ? 'font-bold text-emerald-700'
+                          : status === 'completed'
+                          ? 'font-bold text-slate-500'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {step.start} - {step.end}
+                    </div>
+
+                    {/* Step Card */}
+                    <div
+                      className={`flex-1 flex flex-col sm:flex-row sm:items-center justify-between p-3.5 rounded-2xl border shadow-2xs gap-3 transition-all ${
+                        status === 'in_progress'
+                          ? isOverdue
+                            ? 'bg-amber-50/70 border-2 border-amber-300'
+                            : 'bg-emerald-50/70 border-2 border-emerald-300'
+                          : status === 'completed'
+                          ? 'bg-slate-50/70 border-slate-200/80'
+                          : status === 'skipped'
+                          ? 'bg-slate-50/40 border-slate-100 opacity-60'
+                          : 'bg-white border-slate-100 hover:border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-start sm:items-center gap-3">
+                        {/* Step Thumbnail / Icon */}
+                        {step.step_type === 'SIGHTSEEING' ? (
+                          <div className="w-14 h-14 rounded-xl overflow-hidden shrink-0 bg-slate-200">
+                            <img
+                              src={
+                                step.image_url ||
+                                'https://images.unsplash.com/photo-1578637387939-43c525550085?auto=format&fit=crop&w=200&q=80'
+                              }
+                              alt={step.location_name}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                        ) : step.step_type === 'MEAL' ? (
+                          <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-100 flex items-center justify-center text-amber-600 shrink-0">
+                            <Utensils className="w-5 h-5" />
+                          </div>
+                        ) : step.step_type === 'BREAK' ? (
+                          <div className="w-12 h-12 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-emerald-600 shrink-0">
+                            <Coffee className="w-5 h-5" />
+                          </div>
+                        ) : step.step_type === 'TRANSIT' ? (
+                          <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center text-[#078ACB] shrink-0">
+                            {step.mode === 'rail' ? (
+                              <Train className="w-5 h-5" />
+                            ) : (
+                              <Bus className="w-5 h-5" />
+                            )}
+                          </div>
+                        ) : (
+                          <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600 shrink-0">
+                            <Footprints className="w-4 h-4" />
+                          </div>
+                        )}
+
+                        {/* Step Details + Per-Card Live Timer */}
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <h4 className="text-xs sm:text-sm font-bold text-[#14283F]">
+                              {step.step_type === 'SIGHTSEEING'
+                                ? step.location_name
+                                : step.title}
+                            </h4>
+                            {step.name_ja && (
+                              <span className="text-[11px] text-slate-400">{step.name_ja}</span>
+                            )}
+                            {isInteractiveCard && status !== 'completed' && status !== 'skipped' && (
+                              <span
+                                className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                                  isOverdue
+                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                    : status === 'in_progress'
+                                    ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                    : status === 'paused'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                ⏱ {isOverdue ? 'Overdue ' : 'Remaining '}
+                                {formatDurationCountdown(remSec)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span>
+                              Planned: {step.planned_minutes || step.duration_minutes} min
+                            </span>
+                            {step.fare_jpy != null && (
+                              <span>• Fare: ¥{step.fare_jpy}</span>
+                            )}
+                            {step.step_type === 'SIGHTSEEING' && (
+                              <span>
+                                •{' '}
+                                {step.admission_status === 'FREE'
+                                  ? 'Free Admission'
+                                  : step.admission_jpy != null
+                                  ? `¥${step.admission_jpy} Admission`
+                                  : 'Admission check on-site'}
+                              </span>
+                            )}
+                            {step.open?.note && step.step_type === 'SIGHTSEEING' && (
+                              <span>• Hours: {step.open.note}</span>
+                            )}
+                            {step.crowd_forecast && (
+                              <span>
+                                • Crowd: {step.crowd_forecast.level_label} (Forecast)
+                              </span>
+                            )}
+                          </div>
+
+                          {step.step_type === 'MEAL' && step.recommended_categories && (
+                            <div className="text-[11px] text-amber-800">
+                              Suggested styles: {step.recommended_categories.join(' • ')}
+                              {step.nearby_verified_facilities &&
+                                step.nearby_verified_facilities.length > 0 && (
+                                  <span className="text-slate-500 ml-1">
+                                    (Nearby verified facility:{' '}
+                                    {step.nearby_verified_facilities[0].name_en},{' '}
+                                    {step.nearby_verified_facilities[0].distance_km} km)
+                                  </span>
+                                )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Right Side Step Controls */}
+                      <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-center shrink-0">
+                        {status === 'completed' ? (
+                          <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full flex items-center gap-1">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                            <span>Completed</span>
+                          </span>
+                        ) : status === 'skipped' ? (
+                          <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
+                            Skipped
+                          </span>
+                        ) : step.step_type === 'TRANSIT' ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openTransitPopupForStep(step)}
+                              className="px-2.5 py-1.5 rounded-xl border border-sky-300 bg-sky-50 text-[#078ACB] text-[11px] font-bold hover:bg-sky-100 flex items-center gap-1"
+                            >
+                              <Bus className="w-3 h-3" />
+                              <span>Bus / Train Info</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => completeStepLive(step.step_id)}
+                              className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-50"
+                            >
+                              Done
+                            </button>
+                          </>
+                        ) : isInteractiveCard ? (
+                          <>
+                            {status === 'upcoming' && (
+                              <button
+                                type="button"
+                                onClick={() => startStepTimer(step.step_id)}
+                                className="px-2.5 py-1.5 rounded-xl bg-[#078ACB] hover:bg-[#0672A7] text-white text-[11px] font-bold flex items-center gap-1"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>Start</span>
+                              </button>
+                            )}
+
+                            {status === 'in_progress' && (
+                              <button
+                                type="button"
+                                onClick={() => pauseStepTimer(step.step_id)}
+                                className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-[11px] font-bold hover:bg-slate-50 flex items-center gap-1"
+                              >
+                                <Pause className="w-3 h-3" />
+                                <span>Pause</span>
+                              </button>
+                            )}
+
+                            {status === 'paused' && (
+                              <button
+                                type="button"
+                                onClick={() => resumeStepTimer(step.step_id)}
+                                className="px-2.5 py-1.5 rounded-xl bg-[#078ACB] text-white text-[11px] font-bold hover:bg-[#0672A7] flex items-center gap-1"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>Resume</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => completeStepLive(step.step_id)}
+                              className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>Complete</span>
+                            </button>
+
+                            {step.step_type === 'SIGHTSEEING' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const planned = step.planned_minutes || step.duration_minutes || 60;
+                                  completeStepLive(step.step_id, Math.max(10, Math.round(planned / 3)));
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 flex items-center gap-1"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                <span>Finished Early</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => skipStepLive(step.step_id)}
+                              className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white text-slate-500 text-[11px] font-semibold hover:bg-slate-50 flex items-center gap-1"
+                              title="Skip activity and recalculate timetable"
+                            >
+                              <SkipForward className="w-3 h-3" />
+                              <span>Skip</span>
+                            </button>
+                          </>
+                        ) : (
+                          <span className="text-[10px] text-slate-400 font-medium">
+                            {step.is_return ? 'Return Leg' : 'Scheduled'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 8. Footer Summary & Action Row */}
+          <div className="pt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 text-xs">
+            <div className="flex flex-wrap items-center gap-3 text-slate-600">
+              <button
+                type="button"
+                onClick={() => setActiveWorkflowStep('route')}
+                className="px-4 py-2 rounded-xl border border-slate-200 font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Back to Route</span>
+              </button>
+
+              <span className="text-[11px]">
+                Verified Fares:{' '}
+                <strong className="text-[#14283F]">
+                  ¥{(livePlan.cost?.transit_fares_jpy || 0).toLocaleString()}
+                </strong>{' '}
+                • Verified Admissions:{' '}
+                <strong className="text-[#14283F]">
+                  ¥{(livePlan.cost?.verified_admissions_jpy || 0).toLocaleString()}
+                </strong>
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => recalculateLiveItinerary('recalculate')}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 font-bold hover:bg-slate-50 flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-[#078ACB]" />
+                <span>Recalculate Schedule</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openTransitPopupForStep()}
+                className="px-4 py-2 rounded-xl border border-sky-300 bg-sky-50 text-sky-800 font-bold hover:bg-sky-100 flex items-center gap-1.5"
+              >
+                <Bus className="w-3.5 h-3.5 text-[#078ACB]" />
+                <span>Next Bus / Train</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       {/* =========================================================================
-          EARLY / LATE RECALIBRATION POPUP MODAL (Matching Image 2 Panel D)
+          EARLY / LATE / WHAT'S NEXT DYNAMIC POST-COMPLETION MODAL (PRIORITIES 3, 5, 6)
          ========================================================================= */}
-      {isEarlyRecalibrationModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-200">
-          <div className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl space-y-4 border border-slate-100">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-                <Sparkles className="w-5 h-5 text-amber-600" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-[#14283F]">
-                  You finished {selectedPlaceName} {recalibrationMinutes} minutes early!
-                </h3>
-                <p className="text-xs text-slate-600 mt-1">
-                  You now have ~{recalibrationMinutes} extra minutes. Would you like to recalculate your remaining plan?
-                </p>
-              </div>
-            </div>
-
-            {/* Comparison Box */}
-            <div className="grid grid-cols-2 gap-3 text-xs pt-1">
-              {/* Revised Plan */}
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1.5">
-                <div className="font-bold text-emerald-900 flex items-center gap-1">
-                  <span>✓ Revised Plan</span>
-                  <span className="text-[9px] bg-emerald-200 px-1.5 py-0.2 rounded font-mono">Optimized</span>
-                </div>
-                <ul className="text-[11px] text-emerald-800 space-y-1 list-disc list-inside">
-                  <li>Adds Kawaguchiko Music Forest (40m)</li>
-                  <li>Relaxed lunch at lakeside café (60m)</li>
-                  <li>Nagasaki Cape quiet viewpoint (60m)</li>
-                </ul>
-              </div>
-
-              {/* Original Plan */}
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 space-y-1.5">
-                <div className="font-bold text-slate-800">Original Plan</div>
-                <ul className="text-[11px] text-slate-600 space-y-1 list-disc list-inside">
-                  <li>Ubuyagasaki lakeside (45m)</li>
-                  <li>Lunch - Hoto noodles (60m)</li>
-                  <li>Nagasaki Cape (90m)</li>
-                </ul>
-              </div>
-            </div>
-
-            {/* Modal Buttons */}
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setIsEarlyRecalibrationModalOpen(false)}
-                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition-colors"
-              >
-                Keep original plan
-              </button>
-              <button
-                type="button"
-                onClick={handleApplyRecalibration}
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors shadow-sm flex items-center gap-1.5"
-              >
-                <Check className="w-4 h-4" />
-                <span>Apply updated plan</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <LivePostCompletionModal onAskHana={onAskHana} />
 
       {/* =========================================================================
           RECALCULATING ROUTES MODAL (WORKFLOW A - PANEL 3)

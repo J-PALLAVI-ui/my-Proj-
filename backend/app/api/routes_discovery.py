@@ -118,7 +118,13 @@ class RouteRequest(BaseModel):
     place_id: Optional[str] = None
     mode: str = "fujikyu_bus"
     visit_date: Optional[str] = None
-    departure_time: str = "09:30"
+    departure_time: str = "now"
+
+
+@router.get("/trip/clock")
+def trip_clock():
+    """Return authoritative Asia/Tokyo (JST) date and time for real-time itinerary planning."""
+    return ds.get_tokyo_clock_info()
 
 
 @router.get("/discovery/route")
@@ -130,14 +136,15 @@ def route(
     origin_name: Optional[str] = "Origin",
     mode: str = "fujikyu_bus",
     visit_date: Optional[str] = None,
-    departure_time: str = "09:30",
+    departure_time: str = "now",
 ):
     target = place_id or destination_id or "kawaguchiko_oishi_park"
     lat, lon, res_name = resolve_coords(origin_name, origin_lat, origin_lon)
     if mode not in ds.ALL_MODES:
         raise HTTPException(status_code=422, detail=f"Unsupported travel mode '{mode}'.")
-    d = date_cls.fromisoformat(visit_date) if visit_date else datetime.now().date()
-    h, m = departure_time.split(":")[:2]
+    d = ds.resolve_tokyo_date(visit_date)
+    hhmm = ds.resolve_tokyo_hhmm(departure_time)
+    h, m = hhmm.split(":")[:2]
     when = datetime(d.year, d.month, d.day, int(h), int(m))
     try:
         return ds.build_route({"name": res_name, "lat": lat, "lon": lon}, target, mode, when)
@@ -151,13 +158,61 @@ def route_post(req: RouteRequest):
     lat, lon, res_name = resolve_coords(req.origin_name, req.origin_lat, req.origin_lon)
     if req.mode not in ds.ALL_MODES:
         raise HTTPException(status_code=422, detail=f"Unsupported travel mode '{req.mode}'.")
-    d = date_cls.fromisoformat(req.visit_date) if req.visit_date else datetime.now().date()
-    h, m = req.departure_time.split(":")[:2]
+    d = ds.resolve_tokyo_date(req.visit_date)
+    hhmm = ds.resolve_tokyo_hhmm(req.departure_time)
+    h, m = hhmm.split(":")[:2]
     when = datetime(d.year, d.month, d.day, int(h), int(m))
     try:
         return ds.build_route({"name": res_name, "lat": lat, "lon": lon}, target, req.mode, when)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/discovery/nearby")
+def nearby_discovery(
+    current_place_id: Optional[str] = Query(None),
+    lat: Optional[float] = Query(None, ge=-90, le=90),
+    lon: Optional[float] = Query(None, ge=-180, le=180),
+    current_name: Optional[str] = Query(None),
+    return_lat: Optional[float] = Query(None, ge=-90, le=90),
+    return_lon: Optional[float] = Query(None, ge=-180, le=180),
+    mode: str = Query("fujikyu_bus"),
+    visit_date: Optional[str] = Query(None),
+    now_time: Optional[str] = Query(None),
+    remaining_minutes: int = Query(120, ge=5, le=1440),
+    kind: str = Query("all"),
+    exclude_place_ids: Optional[str] = Query(None, description="Comma-separated place IDs to exclude"),
+    max_km: float = Query(12.0, gt=0, le=60),
+    scenario: str = Query("moderate"),
+    only_feasible: bool = Query(True),
+    include_return: bool = Query(False),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(6, ge=1, le=30),
+):
+    excl = [x.strip() for x in (exclude_place_ids or "").split(",") if x.strip()]
+    try:
+        return ds.discover_nearby({
+            "current_place_id": current_place_id,
+            "lat": lat,
+            "lon": lon,
+            "current_name": current_name,
+            "return_lat": return_lat,
+            "return_lon": return_lon,
+            "mode": mode,
+            "visit_date": visit_date,
+            "now_time": now_time,
+            "remaining_minutes": remaining_minutes,
+            "kind": kind,
+            "exclude_place_ids": excl,
+            "max_km": max_km,
+            "scenario": scenario,
+            "only_feasible": only_feasible,
+            "include_return": include_return,
+            "page": page,
+            "page_size": page_size,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 class TripPlanRequest(BaseModel):
@@ -167,14 +222,16 @@ class TripPlanRequest(BaseModel):
     start_location: Optional[str] = None
     place_id: Optional[str] = None
     target_place_id: Optional[str] = None
+    selected_place_ids: List[str] = Field(default_factory=list)
     mode: Optional[str] = "fujikyu_bus"
     travel_mode: Optional[str] = None
     date: Optional[str] = None
-    departure_time: str = "09:30"
+    departure_time: str = "now"
     time_budget_min: Optional[int] = 300
     available_hours: Optional[float] = None
     scenario: str = "moderate"
     meals: Optional[Dict[str, bool]] = None
+    force_dinner: bool = False
     food_styles: List[str] = Field(default_factory=list)
     food_preference: Optional[str] = None
     food_experience: str = "local"
@@ -203,6 +260,52 @@ def trip_plan(req: TripPlanRequest):
         return ds.plan_trip(d)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+class LiveRecalculateRequest(BaseModel):
+    origin_lat: Optional[float] = None
+    origin_lon: Optional[float] = None
+    origin_name: Optional[str] = None
+    start_location: Optional[str] = None
+    current_place_id: Optional[str] = None
+    current_lat: Optional[float] = None
+    current_lon: Optional[float] = None
+    current_location_name: Optional[str] = None
+    primary_place_id: Optional[str] = None
+    mode: str = "fujikyu_bus"
+    date: Optional[str] = None
+    now_time: Optional[str] = None
+    departure_time: Optional[str] = None
+    deadline_time: Optional[str] = None
+    time_budget_min: Optional[int] = 300
+    scenario: str = "moderate"
+    completed_steps: List[Dict[str, Any]] = Field(default_factory=list)
+    pending_items: List[Dict[str, Any]] = Field(default_factory=list)
+    visited_place_ids: List[str] = Field(default_factory=list)
+    action: str = "recalculate"
+    target_place_id: Optional[str] = None
+    target_minutes: Optional[int] = None
+    break_title: Optional[str] = None
+    meal_type: Optional[str] = None
+    meals: Optional[Dict[str, bool]] = None
+    food_styles: List[str] = Field(default_factory=list)
+    food_experience: str = "local"
+    auto_adjust_optional: bool = False
+
+
+@router.post("/trip/recalculate")
+def trip_recalculate_live(req: LiveRecalculateRequest):
+    """Centralized real-time itinerary recalculation engine."""
+    d = req.model_dump()
+    hub = d.get("start_location") or d.get("origin_name") or "Kawaguchiko Station"
+    lat, lon, res_name = resolve_coords(hub, d.get("origin_lat"), d.get("origin_lon"))
+    d["origin_lat"] = lat
+    d["origin_lon"] = lon
+    d["origin_name"] = res_name
+    try:
+        return ds.recalculate_live_itinerary(d)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 class RemainingItem(BaseModel):
@@ -240,7 +343,9 @@ def trip_recalibrate(req: RecalibrateRequest):
     d["origin_lon"] = lon
     d["origin_name"] = res_name
     if not d.get("now_time"):
-        d["now_time"] = datetime.now().strftime("%H:%M")
+        d["now_time"] = ds.tokyo_now().strftime("%H:%M")
+    else:
+        d["now_time"] = ds.resolve_tokyo_hhmm(d["now_time"])
     if not d.get("planned_end_time"):
         d["planned_end_time"] = "15:00"
     if not d.get("deadline_time"):
@@ -256,7 +361,7 @@ def crowd_timing(
     origin_lat: float, origin_lon: float, place_id: str, origin_name: str = "Origin", mode: str = "fujikyu_bus",
     visit_date: Optional[str] = None, preferred_time: str = "10:00", scenario: str = "moderate",
 ):
-    d = date_cls.fromisoformat(visit_date) if visit_date else datetime.now().date()
+    d = ds.resolve_tokyo_date(visit_date)
     try:
         return ds.crowd_timing({"name": origin_name, "lat": origin_lat, "lon": origin_lon}, place_id, mode, d,
                                ds.hhmm_to_min(preferred_time), scenario)
